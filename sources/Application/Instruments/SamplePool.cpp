@@ -25,6 +25,7 @@ SamplePool::~SamplePool() {
 		SAFE_DELETE(wav_[i]) ;
 		SAFE_FREE(names_[i]) ;
 	} ;
+    freeRetired();
 } ;
 
 const char *SamplePool::GetSampleLib() {
@@ -39,8 +40,16 @@ void SamplePool::Reset() {
 		SAFE_DELETE(wav_[i]) ;
 		SAFE_FREE(names_[i]) ;
 	} ;
-	SoundFontManager::GetInstance()->Reset() ;
+    freeRetired();
+    SoundFontManager::GetInstance()->Reset() ;
 } ;
+
+void SamplePool::freeRetired() {
+    for (size_t i = 0; i < retired_.size(); i++) {
+        delete retired_[i];
+    }
+    retired_.clear();
+}
 
 /*
   Returns an element of
@@ -155,13 +164,16 @@ Trace::Log("loadSample", "%s", path);
 
 Path wavPath(path);
 WavFile *wave = WavFile::Open(path);
+if (wave && !wave->GetBuffer(0, wave->GetSize(-1))) {
+    // could not read the sample data: don't add a broken sample
+    SAFE_DELETE(wave);
+}
 if (wave) {
     wav_[count_] = wave;
     const std::string name = wavPath.GetName();
     names_[count_] = (char *)SYS_MALLOC(name.length() + 1);
     strcpy(names_[count_], name.c_str());
     count_++;
-    wave->GetBuffer(0, wave->GetSize(-1));
     wave->Close();
     return SLOAD_OK;
 } else {
@@ -171,6 +183,17 @@ if (wave) {
 }
 
 #define IMPORT_CHUNK_SIZE 1000
+
+// True if both paths name the same file (repeated '/' ignored)
+static bool samePath(std::string a, std::string b) {
+    std::string *s[] = {&a, &b};
+    for (int i = 0; i < 2; i++) {
+        std::string::size_type pos;
+        while ((pos = s[i]->find("//")) != std::string::npos)
+            s[i]->erase(pos, 1);
+    }
+    return a == b;
+}
 
 /*
   Returns a nonnegative int or an element of
@@ -187,6 +210,20 @@ int SamplePool::ImportSample(Path &path) {
     std::string dpath = "samples:";
     dpath+=path.GetName() ;
 	Path dstPath(dpath.c_str()) ;
+
+    // a sample of that name is already in the project: use it rather than
+    // overwriting its file
+    int existing = getIndexOf(path.GetName().c_str());
+    if (existing >= 0 && dstPath.Matches("*.wav"))
+        return existing;
+    // importing a file from the project's own samples folder: copying would
+    // truncate it, and a failed load must not delete it, so load it in place
+    if (samePath(path.GetPath(), dstPath.GetPath())) {
+        int status = dstPath.Matches("*.wav")
+                         ? loadSample(dstPath.GetPath().c_str())
+                         : loadSoundFont(dstPath.GetPath().c_str());
+        return status == SLOAD_OK ? announceLast() : -status;
+    }
 
     // Opens files
 
@@ -210,10 +247,17 @@ int SamplePool::ImportSample(Path &path) {
     // copy file to current project
 
     char buffer[IMPORT_CHUNK_SIZE];
+    int status = SLOAD_OK;
     while (size>0) {
 		int count=(size>IMPORT_CHUNK_SIZE)?IMPORT_CHUNK_SIZE:size ;
-		fin->Read(buffer,1,count) ;
-		fout->Write(buffer,1,count) ;
+        if (fin->Read(buffer, 1, count) != count) {
+            status = SLOAD_ERR_INPUT_FILE;
+            break;
+        }
+        if (fout->Write(buffer, 1, count) != count) {
+            status = SLOAD_ERR_OUTPUT_FILE;
+            break;
+        }
 		size-=count ;
 	} ;
 
@@ -223,17 +267,28 @@ int SamplePool::ImportSample(Path &path) {
 	delete(fout) ;
 
     // now load the sample
-    int status = dstPath.Matches("*.wav")
+    if (status == SLOAD_OK) {
+        status = dstPath.Matches("*.wav")
                      ? loadSample(dstPath.GetPath().c_str())
                      : loadSoundFont(dstPath.GetPath().c_str());
+    }
+    if (status != SLOAD_OK) {
+        // nothing was added: don't keep a copy that can't be loaded
+        FileSystem::GetInstance()->Delete(dstPath.GetPath().c_str());
+        return -status;
+    }
+    return announceLast();
+};
 
+// Tells observers about the last sample added and returns its index
+int SamplePool::announceLast() {
     SetChanged();
     SamplePoolEvent ev ;
 	ev.index_=count_-1 ;
 	ev.type_=SPET_INSERT ;
     NotifyObservers(&ev);
-    return !status ?(count_-1):(-status) ;
-};
+    return count_ - 1;
+}
 
 bool SamplePool::IsImported(std::string name) {
     std::string dpath="samples:";
@@ -253,14 +308,15 @@ int SamplePool::Reassign(std::string name, bool imported) {
     if (count_ == MAX_PIG_SAMPLES)
         return -1;
     int insertedIndex = getIndexOf(name.c_str());
-    if (imported)
+    // the file can exist without being in the pool (e.g. it failed to load)
+    if (imported && insertedIndex >= 0)
         unload(insertedIndex);
 
     std::string aliasPath = "samples:";
     aliasPath += name;
     Path dstPath(aliasPath.c_str());
 
-    if (loadSample(dstPath.GetCanonicalPath().c_str())) {
+    if (loadSample(dstPath.GetCanonicalPath().c_str()) == SLOAD_OK) {
         SetChanged();
         SamplePoolEvent ev;
         ev.index_ = getIndexOf(name.c_str());;
@@ -280,8 +336,8 @@ void SamplePool::PurgeSample(int i) {
 	Path path(wavPath.c_str()) ;
 	//delete wav
 	SAFE_DELETE(wav_[i]) ;
-	// delete name entry
-	SAFE_DELETE(names_[i]) ;
+    // delete name entry (allocated with SYS_MALLOC)
+    SAFE_FREE(names_[i]);
 
 	// delete file
 	FileSystem::GetInstance()->Delete(path.GetPath().c_str()) ;
@@ -311,6 +367,11 @@ void SamplePool::unload(int i) {
 	std::string wavPath="samples:" ;
 	wavPath+=names_[i] ;
 	Path path(wavPath.c_str()) ;
+
+    // an instrument may still be playing the sample, so it is only freed in
+    // Reset(); the name is only read by the UI
+    retired_.push_back(wav_[i]);
+    SAFE_FREE(names_[i]);
 
 	// shift all entries from deleted to end
 	for (int j=i;j<count_-1;j++) {
