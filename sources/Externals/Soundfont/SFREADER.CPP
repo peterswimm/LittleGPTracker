@@ -924,6 +924,8 @@ WORD       mono =        monoSample;
 
 }// end Allocate
 
+#define MAX_INFO_CK_SIZE 65536
+
 SHORT sfReader::storeInfoCks(void)
 /*
 ===============================================================================
@@ -954,29 +956,35 @@ sfVersion *ver;
 
    resetInfoCkValues();   /* Make sure we are playing with a clean slate */
 
-   for(curToken = Ifil; curToken <= Icmt; curToken++) { 
+   for (curToken = Ifil; curToken <= Icmt; curToken++) {
 
-       if( tRIFF.FindCk(tRIFF.GetRIFFToken(curToken)) == SUCCESS ) {
+       // FindCk ignores case, so this also finds the "IFIL" some banks use.
+       // Info chunks are at most 65536 bytes (ICMT); a bigger size is bogus
+       // and would overflow the size + sizeof(sfVersion) below, so the chunk
+       // is treated as absent.
+       if (tRIFF.FindCk(tRIFF.GetRIFFToken(curToken)) == SUCCESS &&
+           tRIFF.GetCkSize() <= MAX_INFO_CK_SIZE) {
 
-	 infoCkValues[curToken ] = new CHAR[ tRIFF.GetCkSize() + 1];
+           infoCkValues[curToken] =
+               new CHAR[tRIFF.GetCkSize() + sizeof(sfVersion)];
 
-	 if (infoCkValues[curToken] == NULL)
-	 {
-	   SetError(EHC_ALLOCATE_PMEM_ERROR);
-	   //resetInfoCkValues();
-	   return EHC_ALLOCATE_PMEM_ERROR;
-	 }
+           if (infoCkValues[curToken] == NULL) {
+               SetError(EHC_ALLOCATE_PMEM_ERROR);
+               // resetInfoCkValues();
+               return EHC_ALLOCATE_PMEM_ERROR;
+           }
 
-	 memset(infoCkValues[curToken], 0, (size_t)(tRIFF.GetCkSize() +1));
+           memset(infoCkValues[curToken], 0,
+                  (size_t)(tRIFF.GetCkSize() + sizeof(sfVersion)));
 
-	 stat = tRIFF.RIFFRead(infoCkValues[curToken], 
-			       1, (size_t) tRIFF.GetCkSize());
+           stat = tRIFF.RIFFRead(infoCkValues[curToken], 1,
+                                 (size_t)tRIFF.GetCkSize());
 
-	 if ( (curToken == Ifil) || ( curToken == Iver )) { /*its a struct...*/
+           if ((curToken == Ifil) || (curToken == Iver)) { /*its a struct...*/
 
-	   ver = (sfVersion*)infoCkValues[curToken];
-	   tRIFF.SwapBytes(&ver->wMajor);
-	   tRIFF.SwapBytes(&ver->wMinor);
+               ver = (sfVersion *)infoCkValues[curToken];
+               tRIFF.SwapBytes(&ver->wMajor);
+               tRIFF.SwapBytes(&ver->wMinor);
 	
 	  #ifdef DEBUG
   	    cout <<"%StoreInfoCks-I-saw token "<< 
@@ -984,30 +992,18 @@ sfVersion *ver;
 	       <<" and stored the value  "
 	       << ver->wMajor<< "."<< ver->wMinor << endl;
 	  #endif
-	 }
-	 else { /* its just a string... */ 
+           } else { /* its just a string... */
 
-	 #ifdef DEBUG
-	   cout<<"%StoreInfoCks-I-saw token "<<tRIFF.GetRIFFToken(curToken)
-	      <<" and stored the value "<< infoCkValues[curToken] << endl;
-	 #endif
-	}       
-     }//
-     else { // we didn't find the current chunk, but wait! is it the ifil?
-       if(curToken == Ifil) { // check if the uppercase equiv it present...
-         if( tRIFF.FindCk("IFIL") == SUCCESS ) {
-  	   infoCkValues[curToken ] = new CHAR[ tRIFF.GetCkSize() + 1];
-  	   stat = tRIFF.RIFFRead(infoCkValues[curToken], 
-			         1, (SHORT) tRIFF.GetCkSize());
-	   ver = (sfVersion*)infoCkValues[curToken];
-	   tRIFF.SwapBytes(&ver->wMajor);
-	   tRIFF.SwapBytes(&ver->wMinor);
-         }
+#ifdef DEBUG
+               cout << "%StoreInfoCks-I-saw token "
+                    << tRIFF.GetRIFFToken(curToken) << " and stored the value "
+                    << infoCkValues[curToken] << endl;
+#endif
+           }
        }
-     }//end else
 
-   }// end for all chunks
-  
+   } // end for all chunks
+
   /*  ok we make sure there is some kind of name for the bank, if there was
    *  was no INAM chunk found, we'll put in a default of SoundFont Bank  
    */ 
